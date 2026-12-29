@@ -20,6 +20,7 @@ import { buildThreadIndex } from "./threads.js";
 import { keywordToFlag } from "../../mapping/flags.js";
 import { selectBodies, structureToBodyParts } from "../../mapping/structure.js";
 import { isGmailAccountWideContentSearch } from "../gmailSearch.js";
+import { filterHasBody, mimeTreeIsEncrypted } from "../bodyFilters.js";
 import { unescapePointerToken } from "../refs.js";
 import { buildRfc822, checkEmailCreate, headerProperties, MissingBlobError, type BodyStructurePart, type JmapEmailCreate } from "../../mapping/buildMime.js";
 import { readBlob } from "../blobs.js";
@@ -430,6 +431,13 @@ export async function emailQuery(
 
   let orderedIds: IdList = full.ids;
 
+  // A `body` filter searches the stored body, which for PGP/MIME and S/MIME
+  // mail is ciphertext. Exclude encrypted candidates before any accounting so
+  // total, position, anchor and collapseThreads all describe the filtered set.
+  if (filterHasBody(filter)) {
+    orderedIds = await postFilterEncrypted(ctx, orderedIds.slice());
+  }
+
   const wantsHasAttachment = findHasAttachment(filter);
   // Gmail text search already compiles hasAttachment into X-GM-RAW. Fetching
   // BODYSTRUCTURE for every hit walks All Mail a second time.
@@ -638,17 +646,17 @@ function pickFirstAddr(addrs: { address?: string }[] | undefined): string | unde
   return addrs?.[0]?.address ?? undefined;
 }
 
-// Post-filter emailIds by their bodyStructure-derived hasAttachment flag.
-// IMAP doesn't expose attachment presence as a SEARCH criterion (without an
-// extension), so this runs an extra FETCH per mailbox group. Performance is
-// fine for v1 — clients that page narrowly stay snappy; the slow path is
-// only triggered when the filter explicitly asks for hasAttachment.
-async function postFilterByHasAttachment(
+// Load the BODYSTRUCTURE of each candidate id: from the email cache when it is
+// there, and by a structure-only FETCH for the gaps (persisting them, so
+// repeat structure filters are IMAP-free; no body is downloaded). Ids whose
+// folder or message can't be read are absent from the map; ids that were
+// looked at but had no readable structure map to null.
+async function loadBodyStructures(
   ctx: MailCtx,
   ids: string[],
-  want: boolean,
-): Promise<string[]> {
-  if (ids.length === 0) return ids;
+): Promise<Map<string, unknown | null>> {
+  const out = new Map<string, unknown | null>();
+  if (ids.length === 0) return out;
   const groups = new Map<number, string[]>();
   for (const id of ids) {
     let parts;
@@ -658,7 +666,6 @@ async function postFilterByHasAttachment(
     arr.push(id);
     groups.set(parts.mailboxIdx, arr);
   }
-  const keep = new Set<string>();
   for (const [mailboxIdx, gids] of groups) {
     const row = ctx.store
       .prep(`SELECT id, name FROM mailbox WHERE id = ? AND account_id = ?`)
@@ -675,8 +682,6 @@ async function postFilterByHasAttachment(
     }
     if (uidByEid.size === 0) continue;
 
-    // BODYSTRUCTURE is immutable — serve from the cache and only FETCH the
-    // gaps (persisting them, so repeat hasAttachment filters are IMAP-free).
     const cachedRows = ctx.store.getEmailCacheRows(
       ctx.account.id, mailboxIdx, uidvalidity, [...uidByEid.keys()],
     );
@@ -685,8 +690,7 @@ async function postFilterByHasAttachment(
       const cached = cachedRows.get(uid);
       if (cached?.bodystructure != null && cached.bodystructure !== "null") {
         try {
-          const has = bodyStructureHasAttachment(JSON.parse(cached.bodystructure));
-          if (has === want) keep.add(eid);
+          out.set(eid, JSON.parse(cached.bodystructure));
           continue;
         } catch { /* corrupt row: refetch */ }
       }
@@ -705,8 +709,7 @@ async function postFilterByHasAttachment(
           const eid = uidByEid.get(uid);
           // A FLAGS-only FETCH pushed mid-command has no structure to judge by.
           if (!eid || !msg.bodyStructure) continue;
-          const has = bodyStructureHasAttachment(msg.bodyStructure);
-          if (has === want) keep.add(eid);
+          out.set(eid, msg.bodyStructure);
           judged.add(uid);
           upserts.push({
             accountId: ctx.account.id,
@@ -717,13 +720,46 @@ async function postFilterByHasAttachment(
           });
         }
         ctx.store.upsertEmailCacheRows(upserts);
-        // Email/get lists one whose structure can't be read as a message without attachments.
-        if (!want) for (const uid of missingUids) if (!judged.has(uid)) keep.add(uidByEid.get(uid)!);
+        for (const uid of missingUids) {
+          if (!judged.has(uid)) out.set(uidByEid.get(uid)!, null);
+        }
       },
       ctx.client,
     );
   }
-  return ids.filter((id) => keep.has(id));
+  return out;
+}
+
+// Post-filter emailIds by their bodyStructure-derived hasAttachment flag.
+// IMAP doesn't expose attachment presence as a SEARCH criterion (without an
+// extension), so this runs an extra FETCH per mailbox group. Performance is
+// fine for v1 — clients that page narrowly stay snappy; the slow path is
+// only triggered when the filter explicitly asks for hasAttachment.
+async function postFilterByHasAttachment(
+  ctx: MailCtx,
+  ids: string[],
+  want: boolean,
+): Promise<string[]> {
+  const structures = await loadBodyStructures(ctx, ids);
+  return ids.filter((id) => {
+    if (!structures.has(id)) return false;
+    const bs = structures.get(id);
+    // Email/get lists one whose structure can't be read as a message without attachments.
+    if (bs === null) return !want;
+    return bodyStructureHasAttachment(bs) === want;
+  });
+}
+
+// Drop candidates whose MIME structure is encrypted, so a `body` search does
+// not return base64 armor or ciphertext as if it were message text. A
+// candidate whose structure couldn't be read is kept rather than hidden.
+async function postFilterEncrypted(ctx: MailCtx, ids: string[]): Promise<string[]> {
+  const structures = await loadBodyStructures(ctx, ids);
+  return ids.filter((id) => {
+    if (!structures.has(id)) return true;
+    const bs = structures.get(id);
+    return bs === null || !mimeTreeIsEncrypted(bs);
+  });
 }
 
 // Whether the message has attachments, by the same rule as Email/get.

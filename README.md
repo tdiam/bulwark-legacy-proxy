@@ -45,7 +45,14 @@ Every image carries a signed build provenance attestation: `gh attestation verif
 - Invitations, cancellations and answers are sent by the proxy, from the user's own address and with an English text, when the calendar server doesn't send them (Radicale, for one). A server that says it does (`calendar-auto-schedule` in its `DAV` header) is left to it. If yours sends without saying so, such as Radicale with its email hook, set "Who sends invitations" for its calendars to the calendar server; answers to invitations then still go out from the proxy, as such servers send none (`"invitations": "server"` under `caldav` in `providers.json`; `"proxy"` and `"auto"` are the others). An account can invite 1,000 people an hour, or as many as `MAX_INVITATIONS_PER_HOUR` says.
 - A newer version of an invitation, and a guest's answer to your own meeting, are taken over from their mail when the webmail asks for it. The calendar server never sees that mail.
 - Microsoft 365 and Outlook.com don't work, because they no longer accept passwords from mail programs.
+- Below, search over encrypted mail is limited by what the server can see.
 - There is no third-party security audit.
+
+## Search and encrypted mail
+
+Server-side search sees the message as stored. For PGP/MIME (`multipart/encrypted`) and S/MIME (`application/pkcs7-mime`) mail that is ciphertext, so a JMAP `body` filter cannot honestly match the decrypted text. The proxy therefore removes encrypted messages from `Email/query` results whenever the filter contains a `body` condition (at any depth of `AND`/`OR`/`NOT`). This costs no extra body downloads: the check uses the cached or fetched `BODYSTRUCTURE` only.
+
+A `text` filter is left unchanged: encrypted mail is still found through its plaintext headers (subject, sender, recipients) and, if the filter has no `body` condition, mixed header filters keep their matches. Inline PGP armor (`text/plain` containing `BEGIN PGP MESSAGE`) is indistinguishable from ordinary text without downloading the body, so `body` and `text` searches may still return such mail; that limitation is accepted. Searchable decrypted encrypted mail is provided by the Bulwark PGP plugin's local index on the client, where the keys are.
 
 [Supported features](https://bulwarkmail.org/docs/imap-proxy/reference) has the full list.
 
