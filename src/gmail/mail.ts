@@ -26,6 +26,7 @@ import {
   type GmailPart,
 } from "./message.js";
 import { gmailFilter, mailboxFilter, mailboxSort } from "./filter.js";
+import { filterHasBody, mimeTreeIsEncrypted } from "../jmap/bodyFilters.js";
 import {
   JmapError,
   accountNotFound,
@@ -1319,6 +1320,33 @@ export class GmailMail {
       type: p.mimeType ?? "application/octet-stream",
     };
   }
+  /**
+   * Drops candidates whose MIME structure is an encrypted envelope (PGP/MIME
+   * or S/MIME). Only message metadata is read (headers and root content type,
+   * never body content), and cached reads are reused.
+   */
+  private async withoutEncrypted<
+    R extends { id: string; threadId: string },
+  >(references: R[]): Promise<R[]> {
+    if (references.length === 0) return references;
+    if (this.api.batch) {
+      // Best effort: fill the metadata cache in bulk before per-id reads.
+      await this.prefetch(references.map((r) => r.id), "metadata").catch(() => {});
+    }
+    const kept: R[] = [];
+    for (const reference of references) {
+      let message: GmailMessage;
+      try {
+        message = await this.message(reference.id, "metadata");
+      } catch (error) {
+        if (error instanceof JmapError && error.type === "notFound") continue;
+        throw error;
+      }
+      if (!mimeTreeIsEncrypted(message.payload)) kept.push(reference);
+    }
+    return kept;
+  }
+
   private async query(
     args: Record<string, unknown>,
   ): Promise<Record<string, unknown>> {
@@ -1632,9 +1660,12 @@ export class GmailMail {
       },
     );
     const ordered = ascending ? [...references].reverse() : references;
+    const candidates = filterHasBody(args.filter)
+      ? await this.withoutEncrypted(ordered)
+      : ordered;
     const seenThreads = new Set<string>();
     const original = this.store.originalIds(this.email);
-    const ids = ordered
+    const ids = candidates
       .filter((r) => {
         if (!args.collapseThreads) return true;
         if (seenThreads.has(r.threadId)) return false;
